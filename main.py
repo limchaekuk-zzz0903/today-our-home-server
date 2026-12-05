@@ -650,7 +650,7 @@ async def device_auth_middleware(request: Request, call_next):
     if (path in _NO_AUTH_PATHS or path.startswith("/docs") or path.startswith("/openapi")
             or path.startswith("/join/") or path.startswith("/.well-known/")
             or path == "/learn" or path.startswith("/learn/")  # 학습 웹앱: 쿠키로 자체 인증
-            or path in {"/privacy", "/terms", "/location-terms"}):  # 공개 약관 URL
+            or path in {"/privacy", "/terms", "/location-terms", "/support"}):  # 공개 약관 URL
         return await call_next(request)
 
     device_id = request.headers.get("X-Device-ID", "")
@@ -1373,6 +1373,83 @@ async def lookup_contacts(data: PhoneLookupReq):
     ]}
 
 
+# ── 계정 삭제(회원 탈퇴) ──────────────────────────────────────────────────────
+# App Store 심사 기준 5.1.1(v): 앱에서 만든 계정은 앱 안에서 지울 수 있어야 한다.
+# 이 사람(user_id)의 모든 기기 기록과 개인 데이터를 지운다. 가족 그룹은 남은 가족이
+# 계속 쓸 수 있게, 방장이면 다른 구성원에게 넘기고 혼자면 그룹째 지운다.
+
+# (테이블, 기기 열) — 사람 단위로 남는 개인 기록.
+_ACCOUNT_DEVICE_TABLES = [
+    ("join_requests", "device_id"), ("device_phones", "device_id"),
+    ("contact_invites", "from_device_id"), ("contact_invites", "to_device_id"),
+    ("chat_messages", "device_id"), ("mission_completions", "user_device_id"),
+    ("reward_redemptions", "user_device_id"), ("wish_tickets", "device_id"),
+    ("role_change_requests", "target_device_id"), ("member_wishes", "device_id"),
+    ("wish_grants", "owner_device_id"), ("location_consents", "device_id"),
+    ("location_events", "device_id"), ("location_pings", "target_device_id"),
+    ("event_completions", "user_device_id"), ("family_points", "device_id"),
+    ("member_stickers", "device_id"), ("sticker_board_completions", "device_id"),
+    ("event_comments", "device_id"), ("event_views", "device_id"),
+    ("learn_sessions", "device_id"), ("shared_events", "created_by"),
+]
+
+
+async def _delete_family_completely(family_id: str) -> None:
+    for table in ("shared_events", "event_views", "invite_codes", "join_requests",
+                  "contact_invites"):
+        await DB.execute(f"DELETE FROM {table} WHERE family_id = ?", family_id)
+    await DB.execute("UPDATE devices SET family_id = NULL WHERE family_id = ?", family_id)
+    await DB.execute("DELETE FROM families WHERE id = ?", family_id)
+
+
+@app.delete("/api/auth/account")
+async def delete_account(request: Request):
+    # 쿼리가 아니라 미들웨어가 검증한 헤더의 기기로만 지운다 — 남의 계정을 못 지우게.
+    device_id = request.headers.get("X-Device-ID", "")
+    row = await DB.fetchrow("SELECT user_id FROM device_secrets WHERE device_id = ?", device_id)
+    user_id = row["user_id"] if row else None
+
+    device_ids = {device_id}
+    if user_id:
+        for r in await DB.fetch("SELECT device_id FROM device_secrets WHERE user_id = ?", user_id):
+            device_ids.add(r["device_id"])
+
+    for dev in device_ids:
+        device = await DB.fetchrow("SELECT * FROM devices WHERE id = ?", dev)
+        family_id = device["family_id"] if device else None
+        if family_id:
+            family = await DB.fetchrow("SELECT * FROM families WHERE id = ?", family_id)
+            if family and family["created_by"] == dev:
+                others = await DB.fetch(
+                    "SELECT id FROM devices WHERE family_id = ? AND id != ? ORDER BY created_at",
+                    family_id, dev)
+                others = [o for o in others if o["id"] not in device_ids]
+                if others:
+                    await DB.execute("UPDATE families SET created_by = ? WHERE id = ?",
+                                     others[0]["id"], family_id)
+                else:
+                    await _delete_family_completely(family_id)
+        await DB.execute(
+            "UPDATE missions SET assignee_device_id = NULL WHERE assignee_device_id = ?", dev)
+        for table, col in _ACCOUNT_DEVICE_TABLES:
+            try:
+                await DB.execute(f"DELETE FROM {table} WHERE {col} = ?", dev)
+            except Exception as e:  # 오래된 DB에 없는 열·테이블은 건너뛴다
+                print(f"[account-delete] {table}.{col} 건너뜀: {e}")
+        await DB.execute("DELETE FROM devices WHERE id = ?", dev)
+        await DB.execute("DELETE FROM device_secrets WHERE device_id = ?", dev)
+
+    if user_id:
+        for table in ("learn_sessions", "learn_progress"):
+            try:
+                await DB.execute(f"DELETE FROM {table} WHERE user_id = ?", user_id)
+            except Exception as e:
+                print(f"[account-delete] {table} 건너뜀: {e}")
+        await DB.execute("DELETE FROM users WHERE id = ?", user_id)
+
+    return {"status": "ok", "devices": len(device_ids)}
+
+
 @app.post("/api/family/create")
 async def create_family(data: FamilyCreateReq):
     device = await _get_device(data.device_id)
@@ -1653,7 +1730,7 @@ async def join_landing_page(code: str):
 
 
 _PRIVACY_CONTACT = "zzz0903apple@gmail.com"
-_PRIVACY_UPDATED = "2026-09-08"
+_PRIVACY_UPDATED = "2026-12-05"
 
 
 @app.get("/privacy", response_class=HTMLResponse)
@@ -1738,7 +1815,8 @@ async def privacy_policy_page():
   <h2>4. 보유 및 파기</h2>
   <ul>
     <li>회원 탈퇴 또는 가족 그룹 삭제 시 관련 데이터를 지체 없이 삭제합니다.</li>
-    <li>앱 내 <b>설정 → 모든 데이터 삭제</b>로 언제든 직접 삭제할 수 있습니다.</li>
+    <li>앱 내 <b>설정 → 계정 삭제(회원 탈퇴)</b>로 계정과 서버의 개인 기록(포인트·위치·채팅·학습 진도 등)을 즉시 삭제할 수 있습니다. 가족 그룹의 방장이면 그룹은 남은 가족에게 넘어가고, 혼자였다면 그룹도 삭제됩니다.</li>
+    <li>앱 내 <b>설정 → 모든 데이터 삭제</b>로 이 기기에 저장된 데이터를 지울 수 있습니다.</li>
     <li>기기에만 저장된 정보는 앱 삭제 시 함께 사라집니다.</li>
     <li><b>위치 이동 기록은 30일</b>만 보관하고 자동 삭제합니다.
         위치 공유를 끄면 즉시 전부 삭제됩니다.</li>
@@ -1788,6 +1866,40 @@ def _legal_page(title: str, body: str) -> HTMLResponse:
 <div class="meta">최종 수정일: {_PRIVACY_UPDATED}</div>
 {body}
 <h2>문의</h2><p><a href="mailto:{_PRIVACY_CONTACT}">{_PRIVACY_CONTACT}</a></p>
+</div></body></html>""")
+
+
+@app.get("/support", response_class=HTMLResponse)
+async def support_page():
+    """App Store '지원 URL' — 문의 방법과 자주 묻는 질문."""
+    return HTMLResponse(f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>오늘우리집 고객 지원</title>
+<style>
+ body {{ font-family: -apple-system, BlinkMacSystemFont, 'Pretendard', sans-serif;
+   background: #FFF7F5; margin: 0; padding: 20px; color: #26221F; }}
+ .wrap {{ background: #fff; border-radius: 20px; padding: 28px 22px; max-width: 720px;
+   margin: 0 auto; box-shadow: 0 8px 24px rgba(0,0,0,0.06); line-height: 1.7; }}
+ h1 {{ font-size: 22px; margin: 0 0 12px; }}
+ h2 {{ font-size: 16px; margin: 24px 0 6px; color: #FF6B8A; }}
+ p, li {{ font-size: 14px; color: #4A4540; }}
+ a {{ color: #FF6B8A; }}
+</style></head><body><div class="wrap">
+<h1>오늘우리집 고객 지원</h1>
+<p>가족 일정·준비물·집안일·포인트를 함께 관리하는 앱 오늘우리집의 도움말이에요.
+궁금한 점이나 불편한 점은 아래 이메일로 보내 주시면 영업일 기준 2일 안에 답장드려요.</p>
+<p><b>문의 이메일:</b> <a href="mailto:{_PRIVACY_CONTACT}">{_PRIVACY_CONTACT}</a></p>
+<h2>가족을 어떻게 초대하나요?</h2>
+<p>가족 탭에서 가족 그룹을 만든 뒤 초대 코드나 QR 코드를 가족에게 보내 주세요.
+가족이 앱에서 코드를 입력하면 방장이 승인해 함께 쓸 수 있어요.</p>
+<h2>학교 알림장을 일정으로 넣을 수 있나요?</h2>
+<p>Android는 알림 접근을 허용하면 학교 앱 알림에서 날짜·준비물을 자동으로 찾아 일정으로 만들어요.
+iPhone은 알림 수집함에서 알림장을 붙여넣거나 스크린샷·가정통신문 사진을 고르면 글자를 읽어 일정으로 정리해요.</p>
+<h2>계정을 삭제하려면?</h2>
+<p>앱의 <b>설정 → 계정 삭제(회원 탈퇴)</b>를 누르면 계정과 서버의 개인 기록이 즉시 삭제돼요.</p>
+<h2>개인정보</h2>
+<p><a href="/privacy">개인정보처리방침</a> · <a href="/terms">서비스 이용약관</a> ·
+<a href="/location-terms">위치기반서비스 이용약관</a></p>
 </div></body></html>""")
 
 
