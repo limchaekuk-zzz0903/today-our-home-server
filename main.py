@@ -255,6 +255,18 @@ _INIT_STMTS = [
         approved_at     TEXT
     )""",
     "CREATE INDEX IF NOT EXISTS idx_mc_family_status ON mission_completions (family_id, status)",
+    # 아이가 "시작할게요"를 누른 기록 — 부모가 '하는 중'인지 볼 수 있게.
+    # 주기(오늘/이번주) 판정은 기기 시간대로 클라이언트가 한다. 서버(UTC)에서
+    # 자르면 한국 시간 오전 9시에 하루가 바뀐다.
+    """CREATE TABLE IF NOT EXISTS mission_starts (
+        id              TEXT PRIMARY KEY,
+        mission_id      TEXT NOT NULL,
+        family_id       TEXT NOT NULL,
+        user_device_id  TEXT NOT NULL,
+        user_name       TEXT NOT NULL,
+        started_at      TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_mission_starts_family ON mission_starts (family_id, started_at)",
     """CREATE TABLE IF NOT EXISTS rewards (
         id           TEXT PRIMARY KEY,
         family_id    TEXT NOT NULL,
@@ -579,6 +591,11 @@ async def init_db():
         "ALTER TABLE devices ADD COLUMN family_role TEXT",
         # 이 미션을 해내면 소원 하나를 고를 수 있다 (목표 미션).
         "ALTER TABLE missions ADD COLUMN grants_wish INTEGER DEFAULT 0",
+        # 할 시간 — 그 시각에 담당자 기기가 로컬 알림을 띄운다.
+        # due_time = 'HH:MM'(기기 현지 시각), 일회성은 due_date, 매주는 due_weekday(1=월~7=일).
+        "ALTER TABLE missions ADD COLUMN due_time TEXT",
+        "ALTER TABLE missions ADD COLUMN due_date TEXT",
+        "ALTER TABLE missions ADD COLUMN due_weekday INTEGER",
         # 일정 담당자 — member_id는 기기별 로컬 UUID라 동기화해도 서로 못 알아본다.
         # 사람을 가리키는 user_id여야 아이 기기에서도 "내 일정"으로 보인다.
         "ALTER TABLE shared_events ADD COLUMN assignee_user_id TEXT",
@@ -650,6 +667,7 @@ async def device_auth_middleware(request: Request, call_next):
     if (path in _NO_AUTH_PATHS or path.startswith("/docs") or path.startswith("/openapi")
             or path.startswith("/join/") or path.startswith("/.well-known/")
             or path == "/learn" or path.startswith("/learn/")  # 학습 웹앱: 쿠키로 자체 인증
+            or path == "/meal" or path.startswith("/meal/")  # 식사 기록 웹앱: 쿠키로 자체 인증
             or path in {"/privacy", "/terms", "/location-terms", "/support"}):  # 공개 약관 URL
         return await call_next(request)
 
@@ -765,6 +783,9 @@ class MissionUpsertReq(BaseModel):
     icon: Optional[str] = None
     require_approval: bool = True
     recurrence: str = "none"  # none | daily | weekly
+    due_time: Optional[str] = None     # 'HH:MM' — 없으면 시간 없는 미션
+    due_date: Optional[str] = None     # 'YYYY-MM-DD' — 일회성 미션의 날짜
+    due_weekday: Optional[int] = None  # 1=월 ~ 7=일 — 매주 미션의 요일
 
 
 class MissionCompleteReq(BaseModel):
@@ -978,6 +999,7 @@ async def _inherit_previous_device(user_id: str, new_device_id: str) -> Optional
         "UPDATE member_stickers SET device_id = ? WHERE device_id = ?",
         "UPDATE sticker_board_completions SET device_id = ? WHERE device_id = ?",
         "UPDATE mission_completions SET user_device_id = ? WHERE user_device_id = ?",
+        "UPDATE mission_starts SET user_device_id = ? WHERE user_device_id = ?",
         "UPDATE reward_redemptions SET user_device_id = ? WHERE user_device_id = ?",
         "UPDATE missions SET assignee_device_id = ? WHERE assignee_device_id = ?",
         "UPDATE missions SET created_by = ? WHERE created_by = ?",
@@ -1391,12 +1413,13 @@ _ACCOUNT_DEVICE_TABLES = [
     ("member_stickers", "device_id"), ("sticker_board_completions", "device_id"),
     ("event_comments", "device_id"), ("event_views", "device_id"),
     ("learn_sessions", "device_id"), ("shared_events", "created_by"),
+    ("meal_sessions", "device_id"),
 ]
 
 
 async def _delete_family_completely(family_id: str) -> None:
     for table in ("shared_events", "event_views", "invite_codes", "join_requests",
-                  "contact_invites"):
+                  "contact_invites", "meal_logs"):
         await DB.execute(f"DELETE FROM {table} WHERE family_id = ?", family_id)
     await DB.execute("UPDATE devices SET family_id = NULL WHERE family_id = ?", family_id)
     await DB.execute("DELETE FROM families WHERE id = ?", family_id)
@@ -1440,7 +1463,7 @@ async def delete_account(request: Request):
         await DB.execute("DELETE FROM device_secrets WHERE device_id = ?", dev)
 
     if user_id:
-        for table in ("learn_sessions", "learn_progress"):
+        for table in ("learn_sessions", "learn_progress", *meal_log.USER_TABLES):
             try:
                 await DB.execute(f"DELETE FROM {table} WHERE user_id = ?", user_id)
             except Exception as e:
@@ -1797,6 +1820,9 @@ async def privacy_policy_page():
         이름·이메일 등 나머지 연락처 정보는 기기를 벗어나지 않습니다.</li>
     <li><b>캘린더</b> — 기기 캘린더와 일정을 주고받습니다.</li>
     <li><b>카메라·사진</b> — 가정통신문을 촬영해 글자를 인식(OCR)합니다. 인식은 기기에서 처리됩니다.</li>
+    <li><b>식사 사진(선택)</b> — 식사 기록에 올린 사진은 작게 줄여 서버에 저장하고 가족에게만 보입니다.
+        영양을 어림잡기 위해 사진을 Anthropic(Claude)의 분석 서비스로 보내며, 분석 결과(메뉴·열량·영양소)만
+        돌려받아 저장합니다. 사진은 광고나 다른 목적으로 쓰이지 않으며, 기록을 지우거나 회원 탈퇴하면 함께 삭제됩니다.</li>
     <li><b>위치(선택)</b> — 가족이 등록한 안전 구역에 도착·출발할 때, 그리고 가족이
         위치를 물었을 때만 사용합니다. <b>앱 사용 중에만 확인하며 백그라운드 상시 추적을
         하지 않습니다.</b>
@@ -2812,6 +2838,66 @@ async def _broadcast_mission_completed(
 
 # ── 미션 ──────────────────────────────────────────────────────────────────────
 
+MISSION_STARTS_LOOKBACK_DAYS = 8  # 매주 미션의 이번 주 시작 기록까지 덮는다
+
+
+def _normalize_mission_due(
+    recurrence: str, due_time: Optional[str], due_date: Optional[str],
+    due_weekday: Optional[int],
+) -> Tuple[Optional[str], Optional[str], Optional[int]]:
+    """할 시간 검증·정규화. 반복 종류에 맞지 않는 값은 버린다.
+
+    시각은 기기 현지 시각 그대로 저장한다 — 알림은 담당자 기기가 자기 시간대로 띄운다.
+    """
+    if not due_time:
+        return None, None, None
+    try:
+        t = datetime.strptime(due_time.strip(), "%H:%M")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="시간 형식이 올바르지 않아요")
+    time_str = t.strftime("%H:%M")
+
+    if recurrence == "daily":
+        return time_str, None, None
+    if recurrence == "weekly":
+        if due_weekday is None or not 1 <= int(due_weekday) <= 7:
+            raise HTTPException(status_code=400, detail="매주 미션은 요일을 골라주세요")
+        return time_str, None, int(due_weekday)
+    # 일회성
+    if not due_date:
+        raise HTTPException(status_code=400, detail="날짜를 골라주세요")
+    try:
+        d = datetime.strptime(due_date.strip(), "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="날짜 형식이 올바르지 않아요")
+    return time_str, d.strftime("%Y-%m-%d"), None
+
+
+async def _validate_mission_assignee(family_id: str, assignee: Optional[str]) -> Optional[str]:
+    """담당자는 같은 가족의 기기여야 한다. 비어 있으면 가족 모두."""
+    if not assignee:
+        return None
+    row = await DB.fetchrow("SELECT family_id FROM devices WHERE id = ?", assignee)
+    if not row or row["family_id"] != family_id:
+        raise HTTPException(status_code=400, detail="같은 가족에게만 미션을 줄 수 있어요")
+    return assignee
+
+
+async def _broadcast_mission_update(family_id: str, action: str, mission: dict, actor: str):
+    """미션 생성·수정·삭제를 가족에게 알린다 — 담당자 기기가 바로 알림을 예약하게."""
+    try:
+        await _chat_manager.broadcast(family_id, {
+            "type": "mission_update",
+            "action": action,
+            "mission_id": mission["id"],
+            "title": mission["title"],
+            "assignee_device_id": mission.get("assignee_device_id"),
+            "actor_device_id": actor,
+        })
+    except Exception:
+        pass
+
+
 @app.get("/api/family/missions")
 async def list_missions(device_id: str):
     device = await _get_device(device_id)
@@ -2851,26 +2937,34 @@ async def create_mission(data: MissionUpsertReq, request: Request):
     mid = str(uuid.uuid4())
     rec = _norm_recurrence(data.recurrence)
     stickers = max(1, min(int(data.reward_stickers or 1), 10))
+    assignee = await _validate_mission_assignee(family_id, data.assignee_device_id)
+    due_time, due_date, due_weekday = _normalize_mission_due(
+        rec, data.due_time, data.due_date, data.due_weekday)
     if _USE_PG:
         await DB.execute("""
             INSERT INTO missions (id, family_id, created_by, title, description,
                 reward_points, reward_stickers, assignee_device_id, icon,
-                require_approval, recurrence, grants_wish, archived, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, NOW())
+                require_approval, recurrence, grants_wish, due_time, due_date,
+                due_weekday, archived, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, NOW())
         """, mid, family_id, data.device_id, data.title.strip(), data.description,
-            data.reward_points, stickers, data.assignee_device_id, data.icon,
-            1 if data.require_approval else 0, rec, 1 if data.grants_wish else 0)
+            data.reward_points, stickers, assignee, data.icon,
+            1 if data.require_approval else 0, rec, 1 if data.grants_wish else 0,
+            due_time, due_date, due_weekday)
     else:
         await DB.execute("""
             INSERT INTO missions (id, family_id, created_by, title, description,
                 reward_points, reward_stickers, assignee_device_id, icon,
-                require_approval, recurrence, grants_wish, archived, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                require_approval, recurrence, grants_wish, due_time, due_date,
+                due_weekday, archived, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
         """, mid, family_id, data.device_id, data.title.strip(), data.description,
-            data.reward_points, stickers, data.assignee_device_id, data.icon,
-            1 if data.require_approval else 0, rec, 1 if data.grants_wish else 0, _now())
+            data.reward_points, stickers, assignee, data.icon,
+            1 if data.require_approval else 0, rec, 1 if data.grants_wish else 0,
+            due_time, due_date, due_weekday, _now())
 
     row = await DB.fetchrow("SELECT * FROM missions WHERE id = ?", mid)
+    await _broadcast_mission_update(family_id, "created", row, data.device_id)
     return {"mission": _serialize(row)}
 
 
@@ -2885,17 +2979,39 @@ async def update_mission(mission_id: str, data: MissionUpsertReq, request: Reque
     await _require_owner_or_leader(
         data.device_id, existing["family_id"], existing["created_by"])
 
+    rec = _norm_recurrence(data.recurrence)
+    # 구버전 앱(담당자·할 시간 UI가 없음)은 이 키를 아예 안 보낸다. 그때 지우면
+    # 새 앱에서 정한 담당자·시간이 구버전 앱으로 수정하는 순간 사라진다.
+    # 새 앱은 지울 때 null을 명시해 보낸다.
+    sent = data.model_fields_set
+    assignee = await _validate_mission_assignee(
+        existing["family_id"],
+        data.assignee_device_id if "assignee_device_id" in sent
+        else existing.get("assignee_device_id"))
+    if "due_time" in sent:
+        due_time, due_date, due_weekday = _normalize_mission_due(
+            rec, data.due_time, data.due_date, data.due_weekday)
+    else:
+        try:
+            due_time, due_date, due_weekday = _normalize_mission_due(
+                rec, existing.get("due_time"), existing.get("due_date"),
+                existing.get("due_weekday"))
+        except HTTPException:
+            # 구버전 앱이 반복 종류를 바꿔 기존 시간이 맞지 않게 됐다 — 시간만 내려놓는다.
+            due_time, due_date, due_weekday = None, None, None
     await DB.execute("""
         UPDATE missions SET title = ?, description = ?, reward_points = ?,
             reward_stickers = ?, assignee_device_id = ?, icon = ?,
-            require_approval = ?, recurrence = ?, grants_wish = ?
+            require_approval = ?, recurrence = ?, grants_wish = ?,
+            due_time = ?, due_date = ?, due_weekday = ?
         WHERE id = ?
     """, data.title.strip(), data.description, data.reward_points,
         max(1, min(int(data.reward_stickers or 1), 10)),
-        data.assignee_device_id, data.icon,
-        1 if data.require_approval else 0, _norm_recurrence(data.recurrence),
-        1 if data.grants_wish else 0, mission_id)
+        assignee, data.icon,
+        1 if data.require_approval else 0, rec,
+        1 if data.grants_wish else 0, due_time, due_date, due_weekday, mission_id)
     row = await DB.fetchrow("SELECT * FROM missions WHERE id = ?", mission_id)
+    await _broadcast_mission_update(existing["family_id"], "updated", row, data.device_id)
     return {"mission": _serialize(row)}
 
 
@@ -2906,7 +3022,56 @@ async def delete_mission(mission_id: str, device_id: str):
         return {"status": "ok"}  # idempotent
     await _require_owner_or_leader(device_id, existing["family_id"], existing["created_by"])
     await DB.execute("UPDATE missions SET archived = 1 WHERE id = ?", mission_id)
+    await _broadcast_mission_update(existing["family_id"], "deleted", existing, device_id)
     return {"status": "ok"}
+
+
+@app.post("/api/family/missions/{mission_id}/start")
+async def start_mission(mission_id: str, data: MissionCompleteReq, request: Request):
+    """'시작할게요' — 부모 화면에 '하는 중'으로 보이게 기록하고 가족에게 알린다."""
+    auth = request.headers.get("X-Device-ID", "")
+    if auth != data.device_id:
+        raise HTTPException(status_code=403, detail="본인 기기로만 가능")
+    mission = await DB.fetchrow("SELECT * FROM missions WHERE id = ? AND archived = 0", mission_id)
+    if not mission:
+        raise HTTPException(status_code=404, detail="미션을 찾을 수 없어요")
+    device = await _require_same_family(data.device_id, mission["family_id"])
+    assignee = mission.get("assignee_device_id")
+    if assignee and assignee != data.device_id:
+        raise HTTPException(status_code=403, detail="이 미션은 다른 가족에게 배정됐어요")
+
+    sid = str(uuid.uuid4())
+    await DB.execute(
+        "INSERT INTO mission_starts (id, mission_id, family_id, user_device_id, user_name, started_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        sid, mission_id, mission["family_id"], data.device_id, device["user_name"], _now_utc(),
+    )
+    try:
+        await _chat_manager.broadcast(mission["family_id"], {
+            "type": "mission_started",
+            "mission_id": mission_id,
+            "device_id": data.device_id,
+            "user_name": device["user_name"],
+            "title": mission["title"],
+        })
+    except Exception:
+        pass
+    row = await DB.fetchrow("SELECT * FROM mission_starts WHERE id = ?", sid)
+    return {"start": _serialize(row)}
+
+
+@app.get("/api/family/missions/starts")
+async def list_mission_starts(device_id: str):
+    device = await _get_device(device_id)
+    family_id = await _require_family(device)
+    since = (datetime.now(timezone.utc) - timedelta(days=MISSION_STARTS_LOOKBACK_DAYS)
+             ).strftime('%Y-%m-%dT%H:%M:%S')
+    rows = await DB.fetch(
+        "SELECT * FROM mission_starts WHERE family_id = ? AND started_at >= ? "
+        "ORDER BY started_at DESC",
+        family_id, since,
+    )
+    return {"starts": [_serialize(r) for r in rows]}
 
 
 @app.post("/api/family/missions/{mission_id}/complete")
@@ -4801,8 +4966,15 @@ def _is_https(request: Request) -> bool:
     return proto.split(",")[0].strip() == "https"
 
 
-async def _learn_issue_session(request: Request) -> Optional[str]:
-    """X-Device 헤더가 맞으면 새 학습 세션 토큰을 만든다. 계정 없는 기기는 None."""
+# 웹뷰 페이지별 세션 표. 표 이름은 SQL 에 그대로 들어가니 여기 있는 것만 받는다.
+_WEB_SESSION_TABLES = {"learn_sessions", "meal_sessions"}
+
+
+async def _learn_issue_session(request: Request, table: str = "learn_sessions") -> Optional[str]:
+    """X-Device 헤더가 맞으면 새 웹뷰 세션 토큰을 만든다. 계정 없는 기기는 None.
+    table 로 페이지마다 따로 둔다 — 같은 표를 쓰면 한 페이지를 열 때 다른 페이지 세션이 지워진다."""
+    if table not in _WEB_SESSION_TABLES:
+        raise ValueError(f"unknown session table: {table}")
     device_id = request.headers.get("X-Device-ID", "")
     secret = request.headers.get("X-Device-Secret", "")
     if not device_id or not secret:
@@ -4815,25 +4987,28 @@ async def _learn_issue_session(request: Request) -> Optional[str]:
     now = int(datetime.now(timezone.utc).timestamp())
     # 같은 기기의 옛 토큰과 만료된 토큰은 정리 — 표가 끝없이 자라지 않게.
     await DB.execute(
-        "DELETE FROM learn_sessions WHERE device_id = ? OR expires_at < ?", device_id, now
+        f"DELETE FROM {table} WHERE device_id = ? OR expires_at < ?", device_id, now
     )
     # 뒤에 비밀의 지문을 붙여, 비밀이 바뀌면(다시 로그인) 이 토큰도 죽게 한다.
     token = f"{uuid.uuid4().hex}{uuid.uuid4().hex}.{_secret_digest(secret)[:16]}"
     await DB.execute(
-        "INSERT INTO learn_sessions (token, device_id, user_id, expires_at) VALUES (?, ?, ?, ?)",
+        f"INSERT INTO {table} (token, device_id, user_id, expires_at) VALUES (?, ?, ?, ?)",
         token, device_id, row["user_id"], now + _LEARN_SESSION_DAYS * 86400,
     )
     return token
 
 
-async def _learn_session_user(request: Request) -> Optional[dict]:
-    """쿠키의 학습 세션 → {user_id, device_id}. 만료·재로그인·기기 탈퇴면 None."""
-    token = request.cookies.get(_LEARN_COOKIE, "")
+async def _learn_session_user(request: Request, table: str = "learn_sessions",
+                             cookie: str = _LEARN_COOKIE) -> Optional[dict]:
+    """쿠키의 웹뷰 세션 → {user_id, device_id}. 만료·재로그인·기기 탈퇴면 None."""
+    if table not in _WEB_SESSION_TABLES:
+        raise ValueError(f"unknown session table: {table}")
+    token = request.cookies.get(cookie, "")
     if not token or "." not in token:
         return None
     row = await DB.fetchrow(
         "SELECT ls.device_id, ls.user_id, ls.expires_at, ds.secret, ds.user_id AS cur_user "
-        "FROM learn_sessions ls JOIN device_secrets ds ON ds.device_id = ls.device_id "
+        f"FROM {table} ls JOIN device_secrets ds ON ds.device_id = ls.device_id "
         "WHERE ls.token = ?",
         token,
     )
@@ -5043,6 +5218,18 @@ async def learn_put_progress(request: Request):
 import learn_tts  # noqa: E402 — 읽어 주기 음성(/learn/api/tts…). 로그인 없이 누구나.
 
 learn_tts.register(app)
+
+import meal_log  # noqa: E402 — 우리집 식사 기록(/meal/). 앱 웹뷰 쿠키로 인증.
+
+_INIT_STMTS.extend(meal_log.INIT_STMTS)
+meal_log.register(app, meal_log.Deps(
+    db=DB,
+    issue_session=_learn_issue_session,
+    session_user=_learn_session_user,
+    family_members=_get_family_members,
+    broadcast_meal_plan=_broadcast_meal_update,
+    is_https=_is_https,
+))
 
 
 @app.get("/learn/{name}", include_in_schema=False)
