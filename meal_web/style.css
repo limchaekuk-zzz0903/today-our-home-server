@@ -1,4 +1,5 @@
-/* 우리집 식사 기록 — 아이부터 어르신까지 읽기 쉽게: 큰 글씨, 큰 버튼, 그림+글자 함께. */
+/* 우리집 식사 기록 — 앱의 다른 화면과 같은 글꼴·글씨 크기(본문 15, 제목 16~20). 버튼은 넉넉하게, 그림+글자 함께.
+   글씨를 키우고 싶은 분은 휴대폰 글꼴 크기 설정을 따른다(안드로이드 웹뷰가 자동 반영). */
 :root {
   --bg: #f2f4f7;
   --card: #ffffff;
@@ -18,8 +19,8 @@
   --none: #b91c1c;
   --none-soft: #fdecec;
   --radius: 24px;
-  --tap: 56px;
-  font-size: 18px;
+  --tap: 52px;
+  font-size: 15px;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -44,9 +45,10 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
 body {
-  font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR",
-    "Malgun Gothic", sans-serif;
-  line-height: 1.5;
+  font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo",
+    "Noto Sans KR", "Malgun Gothic", sans-serif;
+  line-height: 1.45;
+  letter-spacing: -0.01em;
   -webkit-text-size-adjust: 100%;
   padding-bottom: calc(32px + env(safe-area-inset-bottom));
 }
@@ -60,7 +62,7 @@ button { cursor: pointer; }
 
 /* 머리 */
 .top { display: flex; align-items: center; gap: 8px; margin: 4px 0 12px; }
-.top h1 { font-size: 1.35rem; margin: 0; flex: 1; }
+.top h1 { font-size: 1.35rem; letter-spacing: -0.03em; margin: 0; flex: 1; }
 .datebar {
   display: flex; align-items: center; justify-content: space-between;
   background: var(--card); border-radius: 999px; padding: 4px; margin-bottom: 12px;
@@ -97,18 +99,18 @@ button { cursor: pointer; }
 
 /* 큰 버튼 */
 .cta {
-  width: 100%; min-height: 72px; border: 0; border-radius: 20px;
-  background: var(--primary); color: var(--primary-ink); font-size: 1.2rem; font-weight: 800;
+  width: 100%; min-height: 60px; border: 0; border-radius: 18px;
+  background: var(--primary); color: var(--primary-ink); font-size: 1.1rem; font-weight: 800;
   display: flex; align-items: center; justify-content: center; gap: 10px;
 }
-.cta .emoji { font-size: 1.6rem; }
+.cta .emoji { font-size: 1.4rem; }
 .linkbtn { border: 0; background: transparent; color: var(--primary); font-weight: 700;
   min-height: 48px; padding: 0 8px; width: 100%; }
 .linkbtn.inline { width: auto; min-height: 44px; text-decoration: underline; font-size: inherit; }
 .cta:disabled { opacity: .7; }
 .center { text-align: center; }
 .btn {
-  min-height: 52px; border-radius: 16px; border: 0; padding: 0 18px; font-weight: 700;
+  min-height: 48px; border-radius: 14px; border: 0; padding: 0 18px; font-weight: 700;
   background: var(--fill);
 }
 .btn.primary { background: var(--primary); color: var(--primary-ink); }
@@ -121,8 +123,8 @@ button { cursor: pointer; }
 /* 끼니 고르기 */
 .choices { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
 .choice {
-  min-height: 64px; border-radius: 18px; border: 2px solid var(--line); background: var(--card);
-  font-weight: 700; font-size: 1.05rem; display: flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 56px; border-radius: 16px; border: 2px solid var(--line); background: var(--card);
+  font-weight: 700; font-size: 1rem; display: flex; align-items: center; justify-content: center; gap: 8px;
 }
 .choice[aria-pressed="true"] { border-color: var(--primary); background: var(--primary-soft); }
 
@@ -130,10 +132,10 @@ button { cursor: pointer; }
 .meal { display: flex; gap: 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line);
   width: 100%; background: transparent; border-left: 0; border-right: 0; border-bottom: 0; text-align: left; }
 .meal:first-of-type { border-top: 0; }
-.thumb { width: 72px; height: 72px; border-radius: 16px; object-fit: cover; background: var(--fill);
-  flex: 0 0 auto; display: grid; place-items: center; font-size: 1.8rem; }
+.thumb { width: 64px; height: 64px; border-radius: 16px; object-fit: cover; background: var(--fill);
+  flex: 0 0 auto; display: grid; place-items: center; font-size: 1.6rem; }
 .meal .info { flex: 1; min-width: 0; }
-.meal .title { font-weight: 700; font-size: 1.05rem; }
+.meal .title { font-weight: 700; font-size: 1.05rem; letter-spacing: -0.02em; }
 .meal .meta { font-size: .85rem; color: var(--sub); }
 .pill { display: inline-block; font-size: .8rem; font-weight: 700; border-radius: 999px; padding: 2px 10px;
   background: var(--fill); color: var(--sub); }
@@ -188,8 +190,8 @@ button { cursor: pointer; }
 .sheet h2 { margin: 0 0 14px; font-size: 1.25rem; }
 .sheet h3 { font-size: 1rem; margin: 18px 0 8px; }
 .sheet .preview { width: 100%; max-height: 42vh; object-fit: cover; border-radius: 20px; background: var(--fill); }
-.field { width: 100%; min-height: 56px; border-radius: 16px; border: 2px solid var(--line);
-  background: var(--card); padding: 0 14px; font-size: 1.05rem; }
+.field { width: 100%; min-height: 52px; border-radius: 16px; border: 2px solid var(--line);
+  background: var(--card); padding: 0 14px; font-size: 1rem; }
 .nutri { width: 100%; border-collapse: collapse; }
 .nutri td { padding: 8px 4px; border-top: 1px solid var(--line); }
 .nutri td:last-child { text-align: right; font-weight: 700; }
